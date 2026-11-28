@@ -1,0 +1,7 @@
+# Optional creator-only OSINT tooling. Installed only with the INSTALL_OSINT=true
+# build arg (see crimson-bot/Dockerfile). services/osint.py detects what is
+# available and degrades gracefully when these are absent.
+sherlock-project==0.15.0
+maigret==0.6.1
+git+https://github.com/laramies/theHarvester.git@4.11.1#egg=theHarvester
+playwright

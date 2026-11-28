@@ -490,6 +490,7 @@ def profile_increment_interaction(user_id: str, push_name: Optional[str] = None)
     p = profile_get(user_id)
     p["interaction_count"] = p.get("interaction_count", 0) + 1
     p["last_seen"] = datetime.now().isoformat()
+    name_before = (p.get("name"), list(p.get("nicknames") or []))
 
     if push_name and push_name.strip():
         clean_name = push_name.strip()
@@ -504,8 +505,18 @@ def profile_increment_interaction(user_id: str, push_name: Optional[str] = None)
             p["name"] = clean_name
             log.info("[Profile] Updated name for %s: %s", user_id, clean_name)
 
-    if p["interaction_count"] % 5 == 0:
-        profile_update(user_id, **p)
+    if (p.get("name"), list(p.get("nicknames") or [])) != name_before:
+        profile_update(user_id, name=p["name"], nicknames=p["nicknames"],
+                       interaction_count=p["interaction_count"])
+    else:
+        # Cheap single-row update; the old "save every 5th" logic re-read the
+        # stale count each time, so the counter never advanced past 1.
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE profiles SET interaction_count = interaction_count + 1, last_seen = ?, updated_at = ? "
+                "WHERE user_id = ?",
+                (p["last_seen"], time.time(), user_id),
+            )
     return p
 
 
@@ -586,6 +597,11 @@ def profile_get_context_string(user_id: str) -> str:
     interests = p.get("interests", [])
     if interests:
         parts.append(f"Interests: {', '.join(interests[-10:])}")
+
+    prefs = p.get("preferences") or {}
+    if isinstance(prefs, dict) and prefs:
+        pref_items = list(prefs.items())[-10:]
+        parts.append("Preferences: " + "; ".join(f"{k}: {v}" for k, v in pref_items))
 
     first_seen = p.get("first_seen")
     if first_seen:

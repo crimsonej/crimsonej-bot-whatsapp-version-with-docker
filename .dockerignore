@@ -23,3 +23,18 @@ tmp/
 temp/
 .git/
 .vscode/
+# Runtime state with users' data: never bake into images
+crimson-bot/sessions.json
+crimson-bot/user_profiles.json
+user_profiles.json
+crimson-bot/group_state.json
+crimson-bot/memory_links.json
+crimson-bot/mood_state.json
+crimson-bot/boundaries_state.json
+crimson-bot/feedback_state.json
+crimson-bot/personal_events.json
+crimson-bot/conversation_summaries.json
+crimson-bot/tasks.json
+crimson-bot/group_vaults/
+**/*.json.lock
+crimson-bot/trading/cache/

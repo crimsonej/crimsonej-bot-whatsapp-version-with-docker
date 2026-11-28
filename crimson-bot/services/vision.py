@@ -152,7 +152,7 @@ def analyze_image_with_nvidia(image_base64: str, prompt: str = "Describe this im
     url = "https://integrate.api.nvidia.com/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
-        "model": "nvidia/llama-3.1-nemotron-nano-vl-8b-v1",
+        "model": "",  # chosen below
         "messages": [
             {
                 "role": "user",
@@ -166,13 +166,16 @@ def analyze_image_with_nvidia(image_base64: str, prompt: str = "Describe this im
         "temperature": 0.3
     }
 
+    from core.llm import NVIDIA_VISION, NVIDIA_VISION_FALLBACK, thinking_off_kwargs
     vision_models = [
-        os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct"),
-        "meta/llama-3.2-90b-vision-instruct",
+        os.getenv("NVIDIA_VISION_MODEL") or NVIDIA_VISION,
+        NVIDIA_VISION_FALLBACK,
     ]
 
     for model_index, model in enumerate(dict.fromkeys(vision_models)):
         payload["model"] = model
+        payload.pop("chat_template_kwargs", None)
+        payload.update(thinking_off_kwargs(model))
         for attempt in range(max_retries):
             try:
                 response = requests.post(url, headers=headers, json=payload, timeout=30)
@@ -181,8 +184,8 @@ def analyze_image_with_nvidia(image_base64: str, prompt: str = "Describe this im
                     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
                     return content.strip() if content else "No description returned."
                 log.warning("NVIDIA VLM model %s attempt %d failed: %s - %s", model, attempt + 1, response.status_code, response.text[:200])
-                if response.status_code == 410:
-                    break
+                if response.status_code in (400, 403, 404, 410, 422):
+                    break  # model unavailable / rejected: retrying won't help, try the next one
             except Exception as e:
                 log.warning("NVIDIA VLM model %s attempt %d exception: %s", model, attempt + 1, e)
             if attempt < max_retries - 1:
@@ -468,7 +471,7 @@ def parse_document_with_nvidia(
     max_retries: int = 3
 ) -> dict:
     """
-    Parse document using NVIDIA's Vision model (llama-3.2-11b-vision-instruct).
+    Parse document using NVIDIA's vision model (core.llm.NVIDIA_VISION).
     Extracts text, tables, and key information from PDF, DOCX, PPTX, XLSX, images, etc.
     Converts documents to images and uses vision model for analysis.
     """
@@ -534,7 +537,7 @@ def parse_document_with_nvidia(
         })
 
     payload = {
-        "model": "meta/llama-3.2-11b-vision-instruct",
+        "model": (os.getenv("NVIDIA_VISION_MODEL") or __import__("core.llm", fromlist=["NVIDIA_VISION"]).NVIDIA_VISION),
         "messages": [
             {
                 "role": "user",
@@ -542,7 +545,8 @@ def parse_document_with_nvidia(
             }
         ],
         "max_tokens": 4096,
-        "temperature": 0.1
+        "temperature": 0.1,
+        "chat_template_kwargs": {"enable_thinking": False}
     }
 
     for attempt in range(max_retries):
@@ -557,7 +561,7 @@ def parse_document_with_nvidia(
                     "text": content,
                     "tables": [],  # Vision model doesn't return structured tables
                     "images": [],  # Not extracted separately
-                    "metadata": {"model": "meta/llama-3.2-11b-vision-instruct"},
+                    "metadata": {"model": payload["model"]},
                     "raw_response": content
                 }
             else:

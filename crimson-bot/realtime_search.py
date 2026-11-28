@@ -56,8 +56,14 @@ def _distill_query(query: str) -> str:
         q = q[:60].rsplit(" ", 1)[0]
     return q or query
 
+import concurrent.futures
+
+SEARCH_WALL_TIMEOUT = 8
+_SEARCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="search")
+
+
 def search_web(query, max_results=3):
-    """Search using DuckDuckGo (ddgs) with caching and a strict 3s timeout."""
+    """Search using DuckDuckGo (ddgs) with caching and a hard wall-clock timeout."""
     # Distil long queries before searching
     clean_query = _distill_query(query)
     
@@ -70,12 +76,18 @@ def search_web(query, max_results=3):
             return result
 
     try:
-        results = []
-        with DDGS() as ddgs:
-            # Single fast call – no backend iteration loop
-            res = list(ddgs.text(clean_query, max_results=max_results))
-            if res:
-                results = res
+        def _run():
+            with DDGS(timeout=5) as ddgs:
+                return list(ddgs.text(clean_query, max_results=max_results))
+
+        # ddgs may try several engines in turn; cap the total wall-clock time so a
+        # slow search can't eat the whole reply budget.
+        future = _SEARCH_POOL.submit(_run)
+        try:
+            results = future.result(timeout=SEARCH_WALL_TIMEOUT) or []
+        except concurrent.futures.TimeoutError:
+            logger.warning("[Search] timed out after %ss for %r", SEARCH_WALL_TIMEOUT, clean_query)
+            return {"error": "search timed out"}
 
         if not results:
             return {"error": "No results found"}

@@ -1,64 +1,47 @@
+# Core runtime for the Crimsonej AI engine.
+# Heavy, rarely used, creator-only extras (OSINT CLIs, headless browser) live in
+# requirements-osint.txt and are only installed when INSTALL_OSINT=true.
+
+# Web server
 flask
-requests
-python-dotenv
-duckduckgo-search
-ddgs
 gunicorn
-yt-dlp
+requests
+httpx
+python-dotenv
+
+# LLM
 openai
-Pillow
 tiktoken
-PyPDF2
+
+# Search & reading the web
+ddgs
+trafilatura
+beautifulsoup4
+feedparser
+youtube-transcript-api
+yt-dlp
+
+# Images, documents
+Pillow
 pypdf
 pdf2docx
 python-docx
 python-pptx
 openpyxl
 reportlab
-tabulate
-trafilatura
-youtube-transcript-api
-feedparser
-httpx
-beautifulsoup4
-lxml
+tabulate          # pandas DataFrame.to_markdown (spreadsheet reading)
+
+# Trading / charts
+numpy
+pandas
 matplotlib
 yfinance
-pandas
-numpy
-scipy
-ta
-edge-tts
+
+# Voice
 gTTS
-pydub
-pdf2image
-pytesseract
-qrcode
-pytz
-pydantic
+
+# Metrics & optional Redis queue
 prometheus-client
 redis
 rq
 rq-scheduler
-importlib-metadata
-click
-pyyaml
-pytest
-typeguard
-anyio
-playwright
-sherlock-project==0.15.0
-maigret==0.6.1
-git+https://github.com/laramies/theHarvester.git@4.11.1#egg=theHarvester
-sherlock-project==0.15.0
-maigret==0.6.1
-theHarvester==4.11.1
-groq
-huggingface-hub
-aiohttp
-python-magic
-newspaper3k
-markdown
-sympy
-scikit-learn
-

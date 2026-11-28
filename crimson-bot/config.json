@@ -6,22 +6,27 @@
   },
   "models": [
     {
-      "id": "nvidia/nemotron-3-super-120b-a12b",
+      "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "provider": "nvidia",
       "tier": "primary"
     },
     {
-      "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "id": "nvidia/nemotron-3-ultra-550b-a55b",
       "provider": "nvidia",
-      "tier": "scout"
+      "tier": "fallback"
     },
     {
       "id": "llama-3.3-70b-versatile",
       "provider": "groq",
       "tier": "fallback"
+    },
+    {
+      "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "provider": "nvidia",
+      "tier": "scout"
     }
   ],
-  "active_model": "nvidia/nemotron-3-super-120b-a12b",
+  "active_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
   "port": 5000,
   "owner_jid": "123456789012@s.whatsapp.net",
   "proactive_messages_enabled": true,

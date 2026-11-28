@@ -24,6 +24,17 @@ BRIDGE_PID_FILE = os.path.join(ROOT_DIR, ".bridge.pid")
 BOT_LOG_FILE = os.path.join(ROOT_DIR, "bot.log")
 BRIDGE_LOG_FILE = os.path.join(ROOT_DIR, "bridge.log")
 
+
+def bot_command(python_bin: str) -> list[str]:
+    """Run the AI server under gunicorn (production server); fall back to the
+    Flask dev server only if gunicorn isn't installed."""
+    # Check with the interpreter that will actually run the bot (may be a venv).
+    has_gunicorn = subprocess.run([python_bin, "-c", "import gunicorn"],
+                                  capture_output=True).returncode == 0
+    if has_gunicorn:
+        return [python_bin, "-m", "gunicorn", "--config", "gunicorn.conf.py", "bot:app"]
+    return [python_bin, "bot.py", "server"]
+
 def _is_process_zombie(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat", "r") as f:
@@ -69,7 +80,7 @@ def start_services(foreground: bool = False) -> None:
     print("  ► Spawning Python AI Server on port 5000...")
     bot_log = open(BOT_LOG_FILE, "a")
     bot_proc = subprocess.Popen(
-        [python_bin, "bot.py", "server"],
+        bot_command(python_bin),
         cwd=BOT_DIR,
         stdout=bot_log,
         stderr=subprocess.STDOUT,
@@ -114,7 +125,7 @@ def start_services(foreground: bool = False) -> None:
                     print("\033[1;31m[Orchestrator] Python AI Server stopped! Respawning...\033[0m")
                     bot_log = open(BOT_LOG_FILE, "a")
                     bot_proc = subprocess.Popen(
-                        [python_bin, "bot.py", "server"],
+                        bot_command(python_bin),
                         cwd=BOT_DIR,
                         stdout=bot_log,
                         stderr=subprocess.STDOUT,

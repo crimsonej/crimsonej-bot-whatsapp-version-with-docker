@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 
 from core.config import log, cfg
 from core.eventlog import event_log
@@ -1640,7 +1641,12 @@ def execute_tool_calls(tool_calls, messages, user_id, sender_jid=None, media_ser
             search_result = None
             try:
                 variants = _expand_music_queries(query) if _looks_like_media_search(query) else [query]
+                from time import monotonic as _mono  # `time` is a local name in this function
+                _search_started = _mono()
                 for q in variants:
+                    if tried and _mono() - _search_started > 15:
+                        log.warning("[Search] stopping after %d variants (time cap)", len(tried))
+                        break
                     tried.append(q)
                     search_result = _search_with_retries(q)
                     if isinstance(search_result, dict) and search_result.get("results"):
@@ -3370,7 +3376,7 @@ def _is_ambiguous_media_query(query: str) -> bool:
     return len(tokens) <= 2
 
 
-def _search_with_retries(query: str, max_retries: int = 3) -> dict:
+def _search_with_retries(query: str, max_retries: int = 2) -> dict:
     """Perform a web search with retry and backoff on failure."""
     from time import sleep
     from random import random

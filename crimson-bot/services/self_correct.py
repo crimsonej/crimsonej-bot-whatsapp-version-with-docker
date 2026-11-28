@@ -39,7 +39,7 @@ _ENQUEUED_PHRASES = (
 def _last_tool_message(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return the most recent `{"role": "tool", ...}` message, or None."""
     for m in reversed(messages or []):
-        if m.get("role") == "tool":
+        if isinstance(m, dict) and m.get("role") == "tool":
             return m
     return None
 
@@ -73,9 +73,16 @@ def _last_tool_showed_task_id(messages: list[dict[str, Any]]) -> bool:
 def _no_running_task_for(user_id: str) -> bool:
     """True if there is no currently-running task owned by this user."""
     try:
+        import time as _time
         from services.tasks import task_store
-        running = task_store.list(owner_user_id=user_id, status="running", limit=1)
-        return len(running) == 0
+        if task_store.list(owner_user_id=user_id, status="running", limit=1):
+            return False
+        # A task queued during this very turn is still "pending".
+        recent_cutoff = _time.time() - 120
+        for t in task_store.list(owner_user_id=user_id, status="pending", limit=5):
+            if (t.get("created_at") or 0) >= recent_cutoff:
+                return False
+        return True
     except Exception as exc:
         log.debug("[Self-correct] task_store lookup failed: %s", exc)
         return True  # fail-open: assume no task so we still flag the mismatch
@@ -117,13 +124,14 @@ def verify_and_correct(reply: dict[str, Any], messages: list[dict[str, Any]],
         if not task_exists and not _last_tool_showed_task_id(messages) and _no_running_task_for(user_id):
             log.info("[Self-correct] REPLY_DELETE user=%s text=%r",
                      user_id, text[:60])
-            return {"action": "delete", "new_text": ""}
+            return {"action": "delete",
+                    "new_text": "hmm wait, that didn't actually kick off on my end. say it once more?"}
 
     # Rule 2: REPLY_EDIT
     if any(p in lower for p in _DONE_PHRASES):
         last = _last_tool_message(messages)
         if last is not None and _tool_content_is_failure(last.get("content")):
-            correction = f"actually that flopped on me — {text[:80]}"
+            correction = "ah that one flopped on me, it didn't go through. want me to try again?"
             log.info("[Self-correct] REPLY_EDIT user=%s reason=tool_failure",
                      user_id)
             return {"action": "edit", "new_text": correction}

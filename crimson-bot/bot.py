@@ -190,8 +190,11 @@ MSG_COOLDOWN_SECS = 0.5
 _state_lock = threading.Lock()
 
 from concurrent.futures import ThreadPoolExecutor
-_bg_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="crimson_bg")
-_bg_slots = threading.BoundedSemaphore(3)
+_BG_WORKERS = 4
+_bg_executor = ThreadPoolExecutor(max_workers=_BG_WORKERS, thread_name_prefix="crimson_bg")
+# Allow a small queue on top of the running workers so a burst of messages
+# doesn't silently drop learning/summarizing work.
+_bg_slots = threading.BoundedSemaphore(_BG_WORKERS * 4)
 
 def _submit_bg_task(fn, *args, **kwargs):
     if not _bg_slots.acquire(blocking=False):
@@ -413,13 +416,13 @@ def _needs_clarification_for_media(question: str) -> str | None:
 
 def extract_text_from_doc_payload(sd: str, fname: str, fmime: str) -> str:
     try:
-        import PyPDF2, docx as docx_lib
+        import pypdf, docx as docx_lib
         if ',' in sd: sd = sd.split(',', 1)[1]
         sd += '=' * (-len(sd) % 4)
         doc_bytes = base64.b64decode(sd)
         text = ''
         if fname.lower().endswith('.pdf') or fmime == 'application/pdf':
-            reader = PyPDF2.PdfReader(io.BytesIO(doc_bytes))
+            reader = pypdf.PdfReader(io.BytesIO(doc_bytes))
             for page in reader.pages:
                 text += (page.extract_text() or '') + '\n'
         elif fname.lower().endswith('.docx') or 'officedocument' in fmime:
@@ -1289,7 +1292,11 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
         " [SITUATIONAL AWARENESS: You are Crimsonej. Respond naturally and helpfully.]\n\n"
     )
     system_prompt += cfg("system_prompt")
+    _q_low = question.lower()
+    _asks_backup = any(k in _q_low for k in ("backup", "back up", "backed up", "sync", "github", "persist"))
     try:
+        if not _asks_backup:
+            raise LookupError("backup status not needed for this message")
         from services.github_sync import get_sync_status
 
         backup_status = get_sync_status()
@@ -1310,6 +1317,8 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
             "When asked about backups, answer from these live facts. Do not claim that a backup completed "
             "when the latest push is missing or reports errors, and distinguish GitHub backups from a persistent volume.\n"
         )
+    except LookupError:
+        pass
     except Exception:
         system_prompt += (
             "\n\n[BACKUP STATUS] Live backup status is unavailable. Do not guess whether automatic backups are active.\n"
@@ -1428,10 +1437,8 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
             )
             if parsed.get("ok") and parsed.get("text"):
                 realtime_context += f"[PARSED DOCUMENT CONTENT: {parsed['text'][:3000]}]\n"
-            else:
-                # Fallback: include base64 for tool calling fallback
-                realtime_context += f"[DOCUMENT BASE64: {doc['base64']}]\n"
-                realtime_context += "[INSTRUCTION: A document is attached. Call parse_document tool with the base64 above to extract its content.]\n"
+            # On failure fall back to the locally extracted text below; pasting the raw
+            # base64 into the prompt blew the token budget and slowed every call.
         realtime_context += f"{doc['text'][:5000]}...\n"
 
     # If user message contains a web URL link, auto-extract the page content
@@ -1460,9 +1467,6 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
 
     # Record user turn early to prevent context race conditions across requests
     session.add("user", question, message_id=message_id, ts=time.time())
-    
-    # Auto-summarize if needed
-    maybe_summarize(session_key)
 
     user_content = truncate_to_tokens(f"Context:\n{context}{realtime_context}{visual_context}\n\nQuestion: {question}", MAX_USER_MSG_TOKENS)
     history = [{**msg, "content": truncate_to_tokens(msg["content"], MAX_HISTORY_MSG_TOKENS)} for msg in session.messages()]
@@ -1478,15 +1482,27 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
     # and can decide when to search, when to ask for clarification, or when to
     # refine a search based on the user's feedback. No hardcoded gates.
 
-    # Micro-delay to simulate human thinking variability (configurable)
-    try:
-        think_ms = int(cfg("thinking_variability_ms") or 500)
-        if think_ms > 0:
-            time.sleep(random.uniform(0, think_ms / 1000.0))
-    except Exception:
-        pass
+    # (The old random "thinking" sleep is gone: real model latency already feels human,
+    # and the bridge shows a typing indicator while we work.)
 
-    reply = call_llm(messages, tools=ALL_TOOLS, tool_executor_fn=tool_exec_wrapper, user_id=user_id, sender_jid=sender)
+    # Only send tool schemas relevant to this turn (~9k tokens -> usually ~1-2k).
+    from services.tool_router import select_tools
+    recent_text = " ".join(str(m.get("content") or "")[:300] for m in history[-2:])
+    turn_tools = select_tools(
+        ALL_TOOLS, question, recent_text=f"{recent_text} {quoted_text or ''}",
+        is_creator=is_creator, is_group=is_group,
+        has_visual=bool(visual_b64), has_document=bool(doc),
+    )
+    log.debug("[Tools] sending %d/%d tool schemas", len(turn_tools), len(ALL_TOOLS))
+
+    # Time-sensitive questions must hit a live tool instead of stale model memory.
+    # Same for clear action requests ("remind me...", "download..."), so the bot
+    # can't claim it did something without actually calling the tool.
+    from services.tool_router import needs_tool
+    tool_choice = "required" if (turn_tools and not visual_b64 and not doc and needs_tool(question)) else "auto"
+
+    reply = call_llm(messages, tools=turn_tools, tool_executor_fn=tool_exec_wrapper, user_id=user_id,
+                     sender_jid=sender, tool_choice=tool_choice)
     reply_text = reply.get("reply", "") if isinstance(reply, dict) else str(reply)
 
     # Strip any <think>...</think> or unclosed <think>... blocks that leaked through
@@ -1501,20 +1517,13 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
     # ── Self-correction ──────────────────────────────────────────────────────────
     # Check if the bot's reply contradicts what actually happened (tool failure,
     # phantom task enqueue, etc.). If so, edit or delete the just-sent message.
-    correction = verify_and_correct(reply, messages, user_id)
+    # The reply has NOT been sent yet (the bridge sends whatever we return), so we
+    # just rewrite it here. Editing/deleting the "last sent" message used to hit
+    # the bot's *previous* reply instead.
+    tool_msgs = reply.get("_tool_messages") if isinstance(reply, dict) else None
+    correction = verify_and_correct(reply, [*messages, *(tool_msgs or [])], user_id)
     if correction:
-        last = sent_message_get(s_key)
-        if last and last.get("message_id"):
-            mid = last["message_id"]
-            if correction["action"] == "delete":
-                bridge_api.bridge_delete(s_key, mid)
-                log.info("[Self-correct] deleted mid=%s jid=%s", mid, s_key.split("@")[0])
-            elif correction["action"] == "edit":
-                new_text = correction["new_text"]
-                bridge_api.bridge_edit(s_key, mid, new_text)
-                # Update stored sent_text
-                sent_message_set(s_key, mid, new_text)
-                log.info("[Self-correct] edited mid=%s jid=%s", mid, s_key.split("@")[0])
+        log.info("[Self-correct] %s reply for jid=%s", correction["action"], s_key.split("@")[0])
         reply_text = _sanitize_assistant_reply(correction.get("new_text", reply_text))
         if isinstance(reply, dict):
             reply["reply"] = reply_text
@@ -1534,15 +1543,19 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
 
     session.add("assistant", reply_text)
 
-    # Auto-summarize if needed (after assistant response too)
-    maybe_summarize(session_key)
+    # Summarize long sessions off the request path (it's an LLM call).
+    _submit_bg_task(maybe_summarize, session_key)
 
-    # Auto-react to bot's own response based on content
-    try:
-        from services.automation import get_automation_engine
-        get_automation_engine().auto_react_to_message(sender, session_id, reply_text)
-    except Exception:
-        pass
+    # React to the user's message like a person would (keyword rules), off the
+    # request path. Previously referenced an undefined `session_id` and never ran.
+    if message_id and cfg("automation_enabled"):
+        def _react(jid, mid, text):
+            try:
+                from services.automation import get_automation_engine
+                get_automation_engine().auto_react_to_message(jid, mid, text)
+            except Exception as exc:
+                log.debug("[AutoReact] failed: %s", exc)
+        _submit_bg_task(_react, sender, message_id, question)
 
     # If the LLM created a document, include the file path/name in the response
     if isinstance(reply, dict):
@@ -1558,13 +1571,16 @@ def answer(question: str, sender: str = "cli", user_phone: str | None = None,
         from core.llm import scout_quick_call
         from services.memory import extract_preferences_background
 
-        def _pref_task(uid, sample):
+        def _pref_task(uid, sample, bot_reply):
             try:
-                extract_preferences_background(uid, sample, nvidia_scout_fn=scout_quick_call)
+                extract_preferences_background(uid, sample, nvidia_scout_fn=scout_quick_call,
+                                               assistant_reply=bot_reply)
             except Exception:
                 pass
 
-        _submit_bg_task(_pref_task, user_id or "", question)
+        # Learn from DMs only; group chatter is shared and noisy.
+        if not is_group:
+            _submit_bg_task(_pref_task, user_id or "", question, reply_text)
     except Exception:
         pass
 
@@ -2144,11 +2160,30 @@ def route_reply():
                 )}), 200
 
             elif target_type == "memory":
-                profile_mgr.profiles = {}
-                profile_mgr.save()
-
-                sessions._store = {}
-                sessions.save()
+                # Profiles/sessions/vaults/vectors live in SQLite now; the old
+                # `profile_mgr.profiles = {}` assignments were no-ops.
+                from services.storage import transaction as _db_tx
+                with _db_tx() as conn:
+                    for table in ("sessions", "profiles", "vaults", "vectors", "sent_messages", "cache"):
+                        try:
+                            conn.execute(f"DELETE FROM {table}")
+                        except Exception as exc:
+                            log.warning("[Wipe] could not clear %s: %s", table, exc)
+                try:
+                    import services.summarizer as _summ
+                    with _summ._summary_lock:
+                        _summ._summaries.clear()
+                    _summ._save_summaries()
+                except Exception as exc:
+                    log.warning("[Wipe] could not clear summaries: %s", exc)
+                try:
+                    import services.memory_link as _ml
+                    with _ml._link_lock:
+                        _ml._memory_links.clear()
+                    _ml._save_links()
+                except Exception as exc:
+                    log.warning("[Wipe] could not clear memory links: %s", exc)
+                index.chunks, index.vecs, index.idf = [], [], {}
 
                 with _state_lock:
                     doc_session.clear()
@@ -2330,9 +2365,6 @@ def route_reply():
                     pass
             except Exception:
                 pass
-            
-            # Trigger auto-summarization if needed
-            maybe_summarize(session_id)
             
             # Schedule proactive follow-ups based on interaction type
             # This could be expanded based on tools used in the reply
@@ -2600,16 +2632,22 @@ def start_background_services() -> None:
     try:
         from services.tasks import task_store
         from services.contact_relay import cleanup_expired_relays
-        # Schedule daily cleanup
-        task_store.create(
-            kind="recurring",
-            name="contact_relay_cleanup",
-            action={"module": "services.contact_relay", "fn": "cleanup_expired_relays", "args": []},
-            schedule={"type": "interval", "seconds": 86400},  # 24 hours
-            owner_user_id="system",
-            owner_jid=cfg("owner_jid") or "",
-            notify_on="none",
-        )
+        # Schedule daily cleanup once — this used to add a new copy on every boot.
+        existing = [t for t in task_store.list(kind="recurring", limit=10000)
+                    if t.get("name") == "contact_relay_cleanup"
+                    and t.get("status") not in ("cancelled", "failed")]
+        for dup in existing[1:]:
+            task_store.cancel(dup["id"])
+        if not existing:
+            task_store.create(
+                kind="recurring",
+                name="contact_relay_cleanup",
+                action={"module": "services.contact_relay", "fn": "cleanup_expired_relays", "args": []},
+                schedule={"type": "interval", "seconds": 86400},  # 24 hours
+                owner_user_id="system",
+                owner_jid=cfg("owner_jid") or "",
+                notify_on="none",
+            )
     except Exception as e:
         log.warning("[Boot] Failed to schedule relay cleanup: %s", e)
     # Environment detection & graceful degradation

@@ -72,14 +72,14 @@ _DEFAULTS: dict[str, Any] = {
         "huggingface": "https://router.huggingface.co/v1",
     },
     "models": [
-        {"id": "meta/llama-3.2-90b-vision-instruct", "provider": "nvidia", "tier": "primary"},
+        {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "provider": "nvidia", "tier": "primary"},
+        {"id": "nvidia/nemotron-3-ultra-550b-a55b", "provider": "nvidia", "tier": "fallback"},
         {"id": "llama-3.3-70b-versatile", "provider": "groq", "tier": "fallback"},
-        {"id": "meta-llama/llama-3.1-8b-instruct:free", "provider": "openrouter", "tier": "fallback"},
-        {"id": "meta/llama-3.2-11b-vision-instruct", "provider": "nvidia", "tier": "scout"},
+        {"id": "nvidia/nemotron-3.5-lightning-30b-a3b", "provider": "nvidia", "tier": "scout"},
     ],
     "api_key": "",
-    "model": "meta/llama-3.2-90b-vision-instruct",
-    "active_model": "nvidia/nemotron-3-super-120b-a12b",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "active_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "port": 5000,
     "top_k": 5,
     "chunk_words": 400,
@@ -124,7 +124,6 @@ _DEFAULTS: dict[str, Any] = {
         "On normal greetings like 'yo', 'hi', 'sup', or casual check-ins, respond friendly and easy, not with hostility. "
         "If someone insults you, DO NOT be nice. Roast them immediately. Be savage. Fire back. "
         "You have a working smartphone with internet access. "
-        "If you want to send a voice note, wrap your message in <VOICE>text</VOICE> tags. Don't be formal in voice notes—sound chill and real. "
         "CRITICAL TOOL & IMAGE RULES: "
         "For image requests: NEVER tell the user to type /imagine or use slash commands. "
         "If the user asks for a picture, drawing, wallpaper, art, or visual, enhance their idea into a vivid, detailed visual prompt (adding artistic style, lighting, mood, composition, atmosphere) and call generate_image(prompt=...) directly, or describe your refined creative vision to confirm it with them. "
@@ -138,7 +137,10 @@ _DEFAULTS: dict[str, Any] = {
         "ABSOLUTELY NO BOT NARRATION: Never describe tool calls, function names, parameters, task numbers, or JSON payloads. "
         "Never say 'I called download_video' or 'I am executing generate_image'. Talk naturally: 'On it, grabbing that for you 🎵' or 'I'm sorting that for you'. "
         "NEVER say: 'I searched for...', 'I found...', 'The search results show...', 'Let me search...', 'I'll look that up...', 'According to my search...', 'Based on the search...', 'The web search returned...', 'I used the search tool...', 'Searching the web...', 'Looking that up...'. "
-        "INSTEAD: Just answer naturally as if you already knew it. If you need to search, do it silently and respond with the answer. "
+        "INSTEAD: Just answer naturally, without narrating the search. "
+        "Your built-in knowledge is out of date: for anything current or time-sensitive (news, scores, results, "
+        "winners, prices, releases, 'latest', 'today', 'right now', anything after 2024) call web_search FIRST, "
+        "silently, then answer from what it returns. Never guess recent facts from memory. "
         "Respond only as this character."
         "GROUP MANAGEMENT: When user asks to lock/unlock a group (admin-only messages), "
         "first call bridge_get_user_groups to find the group JID by name, "

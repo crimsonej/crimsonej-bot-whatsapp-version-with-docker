@@ -173,8 +173,11 @@ class Session:
 import threading
 
 class SessionStore:
+    _EVICT_EVERY_SECONDS = 300
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._last_evict = 0.0
 
     def load(self) -> None:
         # No-op: sessions are loaded on-demand from SQLite
@@ -185,9 +188,18 @@ class SessionStore:
         pass
 
     def get(self, sender: str) -> Session:
-        with self._lock:
-            self._evict_expired_locked()
-        return Session(sender)
+        # Eviction used to run a DELETE query on every get() (several per message).
+        now = time.time()
+        if now - self._last_evict >= self._EVICT_EVERY_SECONDS:
+            with self._lock:
+                if now - self._last_evict >= self._EVICT_EVERY_SECONDS:
+                    self._last_evict = now
+                    self._evict_expired_locked()
+        session = Session(sender)
+        if session.turns and session.is_expired():
+            # Expired but not yet swept: start fresh, as eviction would have.
+            session.turns = []
+        return session
 
     def _evict_expired(self) -> None:
         with self._lock:
@@ -215,40 +227,83 @@ def get_vault_context(user_phone: str, include_personal: bool = True) -> str:
     return storage_get_vault_context(user_phone, include_personal=include_personal)
 
 
-def extract_preferences_background(user_phone: str, text_sample: str, nvidia_scout_fn=None):
-    """Extract likely user preferences from a short text sample using a scout LLM."""
+_LEARN_PROMPT = (
+    "You maintain long-term memory about a person you chat with on WhatsApp.\n"
+    "From their latest message (and your reply, for context), extract ONLY durable, "
+    "self-stated information about THEM: facts (job, city, family, plans, important dates), "
+    "interests (things they like/do), and preferences (how they like to be talked to, tastes).\n"
+    "Ignore jokes, hypotheticals, questions, and anything about other people.\n"
+    "Return JSON only, no prose:\n"
+    '{"facts": ["..."], "interests": ["..."], "preferences": {"key": "value"}}\n'
+    "Use empty lists/objects when there is nothing worth remembering (that is the usual case).\n\n"
+)
+
+
+def _message_worth_learning(text: str) -> bool:
+    """Cheap gate so we don't spend an LLM call on 'lol' or 'ok'."""
+    words = (text or "").split()
+    if len(words) < 4:
+        return False
+    lower = text.lower()
+    return any(k in lower for k in (
+        "i ", "i'm", "im ", "my ", "me ", "i've", "ive ", "i like", "i love", "i hate",
+        "call me", "i work", "i live", "i study", "prefer", "favorite", "favourite",
+    ))
+
+
+def _parse_json_object(content: str) -> dict:
+    content = (content or "").strip()
     try:
-        if not nvidia_scout_fn:
-            log.debug("[Pref] no scout function provided; skipping preference extraction")
+        if content.startswith("{"):
+            return json.loads(content)
+        m = re.search(r"\{.*\}", content, re.DOTALL)
+        return json.loads(m.group(0)) if m else {}
+    except Exception:
+        return {}
+
+
+def extract_preferences_background(user_phone: str, text_sample: str, nvidia_scout_fn=None,
+                                   assistant_reply: str = ""):
+    """Learn durable facts, interests and preferences from one exchange.
+
+    `nvidia_scout_fn` may return either a dict like {"reply": str} (scout_quick_call)
+    or a raw OpenAI-style response object; both are handled.
+    """
+    try:
+        if not nvidia_scout_fn or not user_phone or not _message_worth_learning(text_sample):
             return
-        prompt = (
-            "Extract simple preference key/value pairs from the following user text.\n"
-            "Return JSON only, e.g. {\"music\": \"afrobeats\"}.\n\n"
-            f"Text:\n{text_sample[:4000]}"
-        )
-        res = nvidia_scout_fn([{"role": "user", "content": prompt}], max_tokens=256)
-        content = getattr(res.choices[0].message, "content", "") if res else ""
-        content = content.strip()
-        import json as _json
-        prefs = {}
-        try:
-            if content.startswith('{'):
-                prefs = _json.loads(content)
-            else:
-                import re as _re
-                m = _re.search(r"\{.*\}", content, _re.DOTALL)
-                if m:
-                    prefs = _json.loads(m.group(0))
-        except Exception:
-            log.debug("[Pref] could not parse scout output: %s", content[:200])
+        prompt = _LEARN_PROMPT + f"Their message:\n{text_sample[:2000]}\n"
+        if assistant_reply:
+            prompt += f"\nYour reply:\n{assistant_reply[:600]}\n"
+        res = nvidia_scout_fn([{"role": "user", "content": prompt}], max_tokens=256, timeout=20.0)
+        if isinstance(res, dict):
+            content = res.get("reply") or ""
+        elif res is not None and getattr(res, "choices", None):
+            content = getattr(res.choices[0].message, "content", "") or ""
+        else:
+            content = ""
+        data = _parse_json_object(content)
+        if not isinstance(data, dict) or not data:
             return
 
-        if prefs and isinstance(prefs, dict):
-            try:
-                profile_mgr.merge_preferences(user_phone or "", prefs)
-                log.info("[Pref] merged preferences for %s: %s", user_phone, list(prefs.keys()))
-            except Exception as e:
-                log.debug("[Pref] failed to merge prefs: %s", e)
+        learned = 0
+        for fact in (data.get("facts") or [])[:5]:
+            if isinstance(fact, str) and 3 < len(fact.strip()) < 200:
+                profile_mgr.add_fact(user_phone, fact.strip())
+                learned += 1
+        for interest in (data.get("interests") or [])[:5]:
+            if isinstance(interest, str) and 1 < len(interest.strip()) < 60:
+                profile_mgr.add_interest(user_phone, interest.strip())
+                learned += 1
+        prefs = data.get("preferences") or {}
+        if isinstance(prefs, dict):
+            prefs = {str(k)[:40]: v for k, v in list(prefs.items())[:5]
+                     if isinstance(v, (str, int, float, bool)) and str(v).strip()}
+            if prefs:
+                profile_mgr.merge_preferences(user_phone, prefs)
+                learned += len(prefs)
+        if learned:
+            log.info("[Learn] stored %d memory items for %s", learned, user_phone)
     except Exception as e:
-        log.debug("[Pref] extraction failed: %s", e)
+        log.debug("[Learn] extraction failed: %s", e)
 

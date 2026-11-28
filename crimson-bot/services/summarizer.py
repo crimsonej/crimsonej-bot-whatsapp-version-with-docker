@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -42,8 +43,11 @@ def _load_summaries() -> None:
 
 def _save_summaries() -> None:
     with _summary_lock:
-        with open(_SUMMARIES_FILE, "w", encoding="utf-8") as f:
-            json.dump(_summaries, f, ensure_ascii=False, indent=2)
+        snapshot = json.dumps(_summaries, ensure_ascii=False)
+    tmp = _SUMMARIES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(snapshot)
+    os.replace(tmp, _SUMMARIES_FILE)  # atomic: no half-written file on crash
 
 _load_summaries()
 
@@ -54,12 +58,17 @@ def get_conversation_summary(session_key: str) -> dict | None:
         return dict(_summaries.get(session_key, {}))
 
 
-def save_conversation_summary(session_key: str, summary: str, key_facts: list[str], turn_count: int) -> None:
-    """Save conversation summary."""
+def save_conversation_summary(session_key: str, summary: str, key_facts: list[str], turn_count: int,
+                              topics: list[str] | None = None, user_state: str = "",
+                              open_threads: list[str] | None = None) -> None:
+    """Save conversation summary (all fields the prompt builder reads)."""
     with _summary_lock:
         _summaries[session_key] = {
             "summary": summary,
             "key_facts": key_facts,
+            "topics": topics or [],
+            "user_state": user_state or "",
+            "open_threads": open_threads or [],
             "turn_count": turn_count,
             "last_updated": datetime.now(TZ).isoformat(),
         }
@@ -70,7 +79,10 @@ def save_conversation_summary(session_key: str, summary: str, key_facts: list[st
 
 SUMMARIZATION_PROMPT = """You are Crimsonej summarizing a conversation for your own memory.
 
-Conversation history (oldest first):
+Your previous summary of this chat (merge it in; keep anything still relevant):
+{previous}
+
+Newer conversation history (oldest first):
 {history}
 
 Create a concise summary that captures:
@@ -96,16 +108,12 @@ def should_summarize(session_key: str) -> bool:
     if not session:
         return False
     
-    turns = len(session.turns)
-    if turns < SUMMARY_TRIGGER_TURNS:
-        return False
-    
-    # Check if already summarized recently
-    existing = get_conversation_summary(session_key)
-    if existing and turns - existing.get("turn_count", 0) < SUMMARY_TRIGGER_TURNS:
-        return False
-    
-    return True
+    existing = get_conversation_summary(session_key) or {}
+    since = float(existing.get("last_ts") or 0)
+    # Session turns are capped (session_max_turns * 2), so count turns newer than
+    # the last summary instead of comparing raw lengths, which stalls at the cap.
+    new_turns = sum(1 for t in session.turns if float(t.get("ts") or 0) > since) if since else len(session.turns)
+    return new_turns >= SUMMARY_TRIGGER_TURNS
 
 
 def summarize_conversation(session_key: str, force: bool = False) -> dict | None:
@@ -122,6 +130,11 @@ def summarize_conversation(session_key: str, force: bool = False) -> dict | None
     if len(turns) < 4:
         return None
     
+    previous = get_conversation_summary(session_key) or {}
+    previous_text = previous.get("summary") or "(none yet)"
+    if previous.get("key_facts"):
+        previous_text += "\nKey facts: " + "; ".join(previous["key_facts"])
+
     # Build history text (last 30 turns max for context)
     recent_turns = turns[-30:]
     history_parts = []
@@ -136,7 +149,7 @@ def summarize_conversation(session_key: str, force: bool = False) -> dict | None
     # Call LLM for summarization
     messages = [
         {"role": "system", "content": "You are Crimsonej. Summarize conversations accurately and concisely."},
-        {"role": "user", "content": SUMMARIZATION_PROMPT.format(history=history)}
+        {"role": "user", "content": SUMMARIZATION_PROMPT.replace("{previous}", previous_text).replace("{history}", history)}
     ]
     
     try:
@@ -160,7 +173,14 @@ def summarize_conversation(session_key: str, force: bool = False) -> dict | None
         
         if summary:
             turn_count = len(turns)
-            save_conversation_summary(session_key, summary, key_facts, turn_count)
+            save_conversation_summary(
+                session_key, summary, key_facts[:15], turn_count,
+                topics=data.get("topics") or [], user_state=data.get("user_state") or "",
+                open_threads=data.get("open_threads") or [],
+            )
+            with _summary_lock:
+                _summaries[session_key]["last_ts"] = time.time()
+            _save_summaries()
             log.info("[Summarizer] Summarized session %s (%d turns)", session_key[:20], turn_count)
             return {"summary": summary, "key_facts": key_facts}
         
@@ -204,12 +224,27 @@ def get_summary_context(session_key: str) -> str:
 
 # ─── Auto-Summarize on Turn Add ────────────────────────────────────────────
 
+_in_flight: set[str] = set()
+
+
 def maybe_summarize(session_key: str) -> None:
-    """Call after adding a turn to check if summarization needed."""
+    """Call after adding a turn to check if summarization needed.
+
+    Runs from a background thread; skips if this session is already being summarized.
+    """
+    if not session_key:
+        return
+    with _summary_lock:
+        if session_key in _in_flight:
+            return
+        _in_flight.add(session_key)
     try:
         summarize_conversation(session_key)
     except Exception as e:
         log.debug("[Summarizer] Auto-summarize failed: %s", e)
+    finally:
+        with _summary_lock:
+            _in_flight.discard(session_key)
 
 
 # ─── Quick Test ────────────────────────────────────────────────────────────
