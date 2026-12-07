@@ -109,6 +109,12 @@ GROUPS: dict[str, tuple[set[str], list[str]]] = {
         [r"ask (him|her|them)", r"when (he|she|they)", r"and then", r"deliver", r"workflow",
          r"relay", r"tell (him|her|them)", r"send (it )?to"],
     ),
+    "outbound_message": (
+        {"bridge_send_text"},
+        [r"send (?:a )?(?:text )?message to", r"send (?:a )?text to",
+         r"text (?:him|her|them|[a-z][\w'-]*) saying",
+         r"message (?:him|her|them|[a-z][\w'-]*) saying", r"tell (?:him|her|them|[a-z][\w'-]*) to say"],
+    ),
     "identity": (
         {"escalate_name_mixup"},
         [r"crimson\b", r"elijah", r"dad", r"creator"],
@@ -178,7 +184,9 @@ def needs_fresh_info(text: str) -> bool:
 _ACTION_RE = re.compile(
     r"(?<![a-z0-9])(?:remind me|set (?:a |an )?(?:reminder|alarm|timer)|schedule|"
     r"every (?:day|morning|night|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
-    r"download|send me (?:the |a |an |that |this )?(?:song|track|video|audio|mp3|mp4|pic|picture|image|photo|sticker|pdf|doc|document)|"
+    r"download|send (?:a )?(?:text )?message to|send (?:a )?text to|text (?:him|her|them|[a-z][\w'-]*) saying|"
+    r"message (?:him|her|them|[a-z][\w'-]*) saying|tell (?:him|her|them|[a-z][\w'-]*) to say|"
+    r"send me (?:the |a |an |that |this )?(?:song|track|video|audio|mp3|mp4|pic|picture|image|photo|sticker|pdf|doc|document)|"
     r"make (?:me )?(?:a |an )?(?:image|picture|pic|sticker|logo|wallpaper|pdf|doc|document|word doc|presentation|slides?)|"
     r"draw (?:me )?|generate (?:a |an )?(?:image|picture|sticker)|convert (?:this|that|it))",
     re.IGNORECASE,

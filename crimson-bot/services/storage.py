@@ -27,7 +27,7 @@ from core.config import BASE_DIR, TZ, cfg, log
 DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR") or BASE_DIR)
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "crimson.db")
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 
 _thread_local = threading.local()
 _init_lock = threading.Lock()
@@ -321,6 +321,16 @@ def init_db() -> None:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_pending ON scheduled_messages(scheduled_at, status)")
             cur.execute("INSERT OR REPLACE INTO schema_version (version) VALUES (6)")
 
+        if current_version < 7:
+            # Preserve the real WhatsApp JID (including @lid identities) so
+            # known contact names can be resolved without guessing from a phone key.
+            try:
+                cur.execute("ALTER TABLE profiles ADD COLUMN jid TEXT")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
+            cur.execute("INSERT OR REPLACE INTO schema_version (version) VALUES (7)")
+
         conn.commit()
         _initialized = True
         log.info("[Storage] Database initialized at %s (v%d)", DB_PATH, _SCHEMA_VERSION)
@@ -412,6 +422,7 @@ def profile_get(user_id: str) -> dict:
 def _row_to_profile(row: sqlite3.Row) -> dict:
     return {
         "user_id": row["user_id"],
+        "jid": row["jid"],
         "name": row["name"],
         "nicknames": json.loads(row["nicknames"] or "[]"),
         "facts": json.loads(row["facts"] or "[]"),
@@ -430,11 +441,12 @@ def _row_to_profile(row: sqlite3.Row) -> dict:
 
 def _profile_insert(conn: sqlite3.Connection, p: dict) -> None:
     conn.execute(
-        """INSERT INTO profiles (user_id, name, nicknames, facts, interests, relationship,
+        """INSERT INTO profiles (user_id, jid, name, nicknames, facts, interests, relationship,
            preferences, relay_requests, escalations, interaction_count, last_seen, first_seen, is_creator, ignore_status, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             p["user_id"],
+            p.get("jid"),
             p["name"],
             json.dumps(p["nicknames"]),
             json.dumps(p["facts"]),
@@ -461,10 +473,11 @@ def profile_update(user_id: str, **fields) -> dict:
         p.update(fields)
         p["last_seen"] = datetime.now().isoformat()
         conn.execute(
-            """UPDATE profiles SET name=?, nicknames=?, facts=?, interests=?, relationship=?,
+            """UPDATE profiles SET jid=?, name=?, nicknames=?, facts=?, interests=?, relationship=?,
                preferences=?, relay_requests=?, escalations=?, interaction_count=?, last_seen=?, first_seen=?, is_creator=?,
                ignore_status=?, updated_at=? WHERE user_id=?""",
             (
+                p.get("jid"),
                 p["name"],
                 json.dumps(p["nicknames"]),
                 json.dumps(p["facts"]),

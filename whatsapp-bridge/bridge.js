@@ -120,10 +120,8 @@ class PerJidQueueManager {
         }
         return new Promise((resolve, reject) => {
             const queue = this.queues.get(jid);
-            if (queue.length >= 2) {
-                const superseded = queue.shift();
-                superseded.resolve(null);
-            }
+            // Never discard a user's message/command just because the current
+            // request is slow. Process this JID in arrival order.
             queue.push({ taskFn, resolve, reject });
             this._processNext(jid);
         });
@@ -212,6 +210,9 @@ async function instrumentedSend(jid, content, options) {
             throw new Error(`invalid_jid:${String(jid)}`);
         }
         const res = await sock.sendMessage(targetJid, content, options);
+        if (!res?.key?.id) {
+            throw new Error('send_unconfirmed: WhatsApp returned no message id');
+        }
         sendCount++;
         lastSendAt = Date.now();
         const kind = typeof content === 'object' ? Object.keys(content)[0] : 'text';
@@ -1133,7 +1134,7 @@ async function handleMessage(msg) {
             await sendAIResponse(msg, from, res, quotedFake, quotedSender);
         } catch (e) {
             console.error('[BRIDGE] AI error:', e.message, e.code || '', e.response?.status || '');
-            await sock.sendMessage(outboundJid(from) || from, {
+            await instrumentedSend(outboundJid(from) || from, {
                 text: "I hit a snag getting that answer. Try again in a moment."
             }).catch(() => { });
         } finally {
@@ -1350,14 +1351,30 @@ async function sendAIResponse(originalMsg, from, response, quotedFake, quotedAut
             }
         }
 
-        try {
-            await trackedSend(sendJid,
-                { text: data.reply, mentions: mentions.length ? mentions : undefined },
-                { quoted: data.reply_to_quoted && quotedFake ? quotedFake : originalMsg }
-            );
-            console.log(`[DEBUG] Reply sent successfully!`);
-        } catch (e) {
-            console.error('[Reply Error]', e.message);
+        const replyContent = { text: data.reply, mentions: mentions.length ? mentions : undefined };
+        const replyOptions = { quoted: data.reply_to_quoted && quotedFake ? quotedFake : originalMsg };
+        let sent = false;
+        for (let attempt = 1; attempt <= 2 && !sent; attempt++) {
+            try {
+                await trackedSend(sendJid, replyContent, replyOptions);
+                sent = true;
+                console.log(`[DEBUG] Reply sent successfully (attempt ${attempt})`);
+            } catch (e) {
+                console.error(`[Reply Error] attempt ${attempt}/2:`, e.message);
+                if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500));
+            }
+        }
+        if (!sent) {
+            // The original reply could not be confirmed. Try one short notice so
+            // a transient send failure is visible instead of looking like silence.
+            try {
+                const fallback = await instrumentedSend(sendJid, {
+                    text: "I couldn't confirm that my reply was delivered. Please resend your message."
+                });
+                if (fallback?.key?.id) lastBotReplyByJid.set(sendJid, fallback.key.id);
+            } catch (fallbackError) {
+                console.error('[Reply Error] fallback send failed:', fallbackError.message);
+            }
         }
     }
 
@@ -1459,7 +1476,11 @@ http.createServer((req, res) => {
                         res.writeHead(400, { 'Content-Type': 'application/json' });
                         return res.end(JSON.stringify({ ok: false, error: 'media_path_outside_sandbox' }));
                     }
-                    if (safePath && fs.existsSync(safePath)) {
+                    if (safePath && !fs.existsSync(safePath)) {
+                        res.writeHead(404, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({ ok: false, error: 'media_file_not_found' }));
+                    }
+                    if (safePath) {
                         const buf = fs.readFileSync(safePath);
                         if (buf.length > 50 * 1024 * 1024) {
                             res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -1492,11 +1513,16 @@ http.createServer((req, res) => {
                                 }
                             }
                         }
-                        fs.unlink(safePath, () => { });
                     } else {
+                        if (typeof text !== 'string' || !text.trim()) {
+                            res.writeHead(400, { 'Content-Type': 'application/json' });
+                            return res.end(JSON.stringify({ ok: false, error: 'missing_text' }));
+                        }
                         const r = await instrumentedSend(target, { text });
                         sent_key = r && r.key;
                     }
+                    if (!sent_key?.id) throw new Error('send_unconfirmed: WhatsApp returned no message id');
+                    if (safePath) fs.unlink(safePath, () => { });
                 } catch (err) {
                     console.error('[API] sendMessage error:', err.message);
                     res.writeHead(500, { 'Content-Type': 'application/json' });

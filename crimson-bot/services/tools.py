@@ -1371,6 +1371,26 @@ BRIDGE_GROUP_ADMIN_ACTION_TOOL = {
     }
 }
 
+BRIDGE_SEND_TEXT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "bridge_send_text",
+        "description": (
+            "Send an exact text message to a WhatsApp contact or group when the user explicitly asks you to send/message/tell them. "
+            "The recipient must be a known contact/group name, phone number, or WhatsApp JID, and the message text must be provided by the user. "
+            "Never invent the recipient or message body; ask the user if either is missing or ambiguous."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "recipient": {"type": "string", "description": "Known contact/group name, phone number, or WhatsApp JID."},
+                "message": {"type": "string", "description": "Exact message text to send."}
+            },
+            "required": ["recipient", "message"]
+        }
+    }
+}
+
 BRIDGE_SEND_DOCUMENT_TOOL = {
     "type": "function",
     "function": {
@@ -1571,6 +1591,7 @@ ALL_TOOLS = [
     BRIDGE_LOCK_GROUP_TOOL,
     BRIDGE_UNLOCK_GROUP_TOOL,
     BRIDGE_GROUP_ADMIN_ACTION_TOOL,
+    BRIDGE_SEND_TEXT_TOOL,
     BRIDGE_SEND_DOCUMENT_TOOL,
     BRIDGE_GET_MESSAGE_TOOL,
     BRIDGE_SEARCH_MESSAGES_TOOL,
@@ -1620,6 +1641,8 @@ def execute_tool_calls(tool_calls, messages, user_id, sender_jid=None, media_ser
         logged_args = args
         if name == "osint_investigate":
             logged_args = {"subject_type": args.get("subject_type"), "subject": "[redacted]"}
+        elif name == "bridge_send_text":
+            logged_args = {"recipient": args.get("recipient"), "message_chars": len(str(args.get("message") or ""))}
         elif name == "publish_temporary_web_app":
             logged_args = {"html_chars": len(str(args.get("html") or "")), "uptime_hours": args.get("uptime_hours", 6)}
         elif name == "revoke_temporary_web_app":
@@ -2816,6 +2839,31 @@ def execute_tool_calls(tool_calls, messages, user_id, sender_jid=None, media_ser
             else:
                 natural = f"Failed to forward: {res.get('error', 'unknown error')}"
             messages.append({"tool_call_id": tool_call.id, "role": "tool", "name": name, "content": natural})
+
+        elif name == "bridge_send_text":
+            recipient = str(args.get("recipient") or "").strip()
+            message = str(args.get("message") or "").strip()
+            if not recipient or not message:
+                natural = "I need both the recipient and the exact message text before I can send it."
+            elif len(message) > 4000:
+                natural = "That message is too long to send in one WhatsApp message. Please shorten it."
+            else:
+                from services.bridge_api import bridge_send, resolve_message_recipient
+                target_jid, resolve_error = resolve_message_recipient(recipient)
+                if not target_jid:
+                    if resolve_error in ("ambiguous_contact", "ambiguous_group"):
+                        natural = f"I found more than one match for {recipient!r}. Please give me the phone number or full group name."
+                    else:
+                        natural = f"I couldn't find {recipient!r}. Use a phone number, WhatsApp JID, or a contact/group name the bot knows."
+                else:
+                    result = bridge_send(target_jid, message)
+                    if result.get("ok") and result.get("message_id"):
+                        natural = f"Sent your message to {recipient}."
+                    else:
+                        natural = f"I couldn't confirm delivery to {recipient}: {result.get('error') or 'WhatsApp returned no message id'}."
+            tool_results["reply"] = natural
+            messages.append({"tool_call_id": tool_call.id, "role": "tool", "name": name, "content": natural})
+            continue
 
         elif name == "bridge_pin_message":
             jid = args.get("jid", "")

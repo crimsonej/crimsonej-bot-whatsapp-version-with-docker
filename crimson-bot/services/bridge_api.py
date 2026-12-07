@@ -51,6 +51,61 @@ def bridge_send(jid: str, text: str, *, timeout: int = 8, media_path: str = "",
     }, timeout=timeout)
 
 
+def resolve_message_recipient(recipient: str, *, timeout: int = 10) -> tuple[str | None, str | None]:
+    """Resolve a message recipient supplied as a JID, phone, known contact, or group name."""
+    value = str(recipient or "").strip()
+    if not value:
+        return None, "missing_recipient"
+    if "@" in value:
+        return value, None
+
+    digits = "".join(ch for ch in value if ch.isdigit())
+    if len(digits) >= 7 and len(digits) <= 16 and len(digits) / max(len(value), 1) >= 0.65:
+        return f"{digits}@s.whatsapp.net", None
+
+    # Resolve against contacts that already have a profile in the bot's memory.
+    key = value.casefold().strip()
+    try:
+        from services.storage import profile_get_all
+        matches: dict[str, str] = {}
+        for user_id, profile in profile_get_all().items():
+            candidates = [profile.get("name"), user_id]
+            nicknames = profile.get("nicknames") or []
+            if isinstance(nicknames, list):
+                candidates.extend(nicknames)
+            if any(str(candidate or "").casefold().strip() == key for candidate in candidates):
+                jid = str(profile.get("jid") or user_id or "").strip()
+                if "@" not in jid:
+                    person_digits = "".join(ch for ch in jid if ch.isdigit())
+                    jid = f"{person_digits}@s.whatsapp.net" if person_digits else ""
+                if jid:
+                    matches[jid] = str(profile.get("name") or user_id)
+        if len(matches) == 1:
+            return next(iter(matches)), None
+        if len(matches) > 1:
+            return None, "ambiguous_contact"
+    except Exception as exc:
+        log.debug("[bridge_api] contact lookup failed: %s", exc)
+
+    # Group subjects are available from the bridge and are matched exactly first.
+    groups_result = bridge_list_groups(timeout=timeout)
+    if groups_result.get("ok"):
+        groups = groups_result.get("groups") or []
+        exact = [g for g in groups if str(g.get("subject") or "").casefold().strip() == key]
+        if len(exact) == 1:
+            return exact[0].get("jid"), None
+        if len(exact) > 1:
+            return None, "ambiguous_group"
+        partial = [g for g in groups if key in str(g.get("subject") or "").casefold()]
+        if len(partial) == 1:
+            return partial[0].get("jid"), None
+        if len(partial) > 1:
+            return None, "ambiguous_group"
+    elif groups_result.get("error"):
+        log.debug("[bridge_api] group lookup unavailable while resolving recipient: %s", groups_result["error"])
+    return None, "recipient_not_found"
+
+
 def bridge_edit(jid: str, message_id: str, new_text: str, *, timeout: int = 6) -> dict[str, Any]:
     """Edit an existing bot message in place."""
     return _post("/edit_message", {"jid": jid, "message_id": message_id, "new_text": new_text}, timeout=timeout)

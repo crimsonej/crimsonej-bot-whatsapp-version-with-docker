@@ -572,8 +572,10 @@ def _sticker_reply_from_visual(image_b64: str, user_phone: str, sender: str) -> 
 
     return {"reply": f"Couldn't generate a sticker reply for that one 😅"}
 
-def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted: str = "", is_group: bool = False) -> dict | None:
+def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted: str = "", is_group: bool = False, is_admin: bool = False) -> dict | None:
     lower = raw_question.lower()
+    profile = profile_mgr.get_profile(user_phone)
+    is_creator = bool(profile.get("is_creator"))
     
     # Contact Relay Commands (Creator Only)
     if lower.startswith("relay approve ") or lower.startswith("relay decline "):
@@ -631,13 +633,15 @@ def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted:
         if not profile.get("is_creator"):
             return {"reply": "Dad only command 😅"}
         
-        parts = lower.split(maxsplit=2)
-        if len(parts) < 2:
+        parts = raw_question.strip().split(maxsplit=2)
+        if len(parts) < 2 or not parts[1].strip():
             return {"reply": "Usage: `clarify <mixup_id> [your response]` or `ignore <mixup_id>`"}
         
-        action = parts[1]
-        escalation_id = parts[2]
-        response = parts[3] if len(parts) > 3 else ""
+        action = parts[0].lower()
+        escalation_id = parts[1]
+        response = parts[2].strip() if len(parts) > 2 else ""
+        if action == "clarify" and not response:
+            return {"reply": "Usage: `clarify <mixup_id> <your response>`"}
         
         from services.escalation import process_mixup_response
         creator_jid = cfg("owner_jid") or ""
@@ -686,6 +690,7 @@ def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted:
             "💬 *User Commands:*\n"
             "📄 */read [prompt]* - Summarize or query an attached/quoted document (.pdf, .docx, .txt)\n"
             "🧠 */learn [text/doc]* - Store document or text in permanent long-term memory\n"
+            "✉️ */send <contact or phone> -- <message>* - Send an exact text message to a known contact or group\n"
             "🎥 */analyze_video [prompt]* - Analyze a video (analyze_video tool with video_url/video_base64)\n"
             "📄 */parse_document [prompt]* - Parse document/PDF (parse_document tool with document_base64/document_url)\n"
             "🎨 */imagine <prompt>* - Generate image (NVIDIA Flux 2 / HF Schnell)\n"
@@ -1160,50 +1165,59 @@ def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted:
         return {"reply": f"Failed to demote: {result.get('error', 'unknown error')}"}
     
     # Scheduled Messages
-    if lower.startswith("/schedule "):
-        parts = raw_question.split(maxsplit=2)
-        if len(parts) < 3:
-            return {"reply": "Usage: `/schedule <time> <message>` — time formats: `10m`, `1h`, `2024-12-25 15:30`"}
-        time_str = parts[1]
-        message = parts[2]
-        from services.bridge_api import bridge_schedule_message
-        import time as time_mod
-        from datetime import datetime, timedelta
-        
-        # Parse time
-        try:
-            if time_str.endswith("m"):
-                minutes = int(time_str[:-1])
-                schedule_at = int(time_mod.time()) + minutes * 60
-            elif time_str.endswith("h"):
-                hours = int(time_str[:-1])
-                schedule_at = int(time_mod.time()) + hours * 3600
-            elif time_str.endswith("d"):
-                days = int(time_str[:-1])
-                schedule_at = int(time_mod.time()) + days * 86400
-            else:
-                # Try parsing as datetime
-                dt = datetime.fromisoformat(time_str)
-                schedule_at = int(dt.timestamp())
-        except Exception:
-            return {"reply": "Invalid time format. Use `10m`, `1h`, `1d`, or `YYYY-MM-DD HH:MM`"}
-        
-        target_jid = session_id if is_group else (user_phone + "@s.whatsapp.net")
-        result = bridge_schedule_message(target_jid, message, schedule_at)
-        if result.get("ok"):
-            return {"reply": f"⏰ Scheduled for {datetime.fromtimestamp(schedule_at).strftime('%Y-%m-%d %H:%M')}"}
-        return {"reply": f"Failed to schedule: {result.get('error', 'unknown error')}"}
+    if lower == "/schedule" or lower.startswith("/schedule "):
+        schedule_args = raw_question.strip()[len("/schedule"):].strip()
+        # Keep the documented date and time together, then retain the rest as
+        # the message body. Relative values such as 10m and 1h also work.
+        match = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}|\S+)(?:\s+(.+))?$", schedule_args)
+        if not match or not match.group(2):
+            return {"reply": "Usage: `/schedule <time> <message>` — use `10m`, `1h`, `1d`, or `YYYY-MM-DD HH:MM`."}
+        when, message = match.group(1).strip(), match.group(2).strip()
+        shorthand = re.fullmatch(r"(\d+)\s*([mhd])", when, flags=re.I)
+        if shorthand:
+            unit = {"m": "minutes", "h": "hours", "d": "days"}[shorthand.group(2).lower()]
+            when = f"in {shorthand.group(1)} {unit}"
+        from services.natural_cron import parse as parse_schedule
+        from services.tasks import task_store
+        from core.config import TZ
+        from datetime import datetime
+        parsed = parse_schedule(when)
+        if not parsed:
+            return {"reply": "Invalid time or time is in the past. Use `10m`, `1h`, `1d`, or a future `YYYY-MM-DD HH:MM`."}
+        schedule, next_run = parsed
+        target_jid = session_id if session_id and "@" in session_id else (f"{user_phone}@s.whatsapp.net" if user_phone else "")
+        if not target_jid:
+            return {"reply": "I couldn't identify which chat to schedule this for."}
+        task = task_store.create(
+            kind="one_shot",
+            name="Scheduled message",
+            action={"module": "services.tasks", "fn": "run_user_reminder",
+                    "kwargs": {"owner_jid": target_jid, "owner_user_id": user_phone or "",
+                               "what": message, "task_name": "Scheduled message"}},
+            schedule=schedule,
+            owner_user_id=user_phone or "",
+            owner_jid=target_jid,
+            notify_on="none",
+            metadata={"source": "slash_command", "message": message},
+        )
+        when_text = datetime.fromtimestamp(next_run.timestamp(), TZ).strftime("%Y-%m-%d %H:%M")
+        return {"reply": f"⏰ Scheduled for {when_text} (task #{task['id']})."}
     
-    if lower.startswith("/cancel_schedule "):
-        parts = raw_question.split()
-        if len(parts) < 2:
+    if lower == "/cancel_schedule" or lower.startswith("/cancel_schedule "):
+        parts = raw_question.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
             return {"reply": "Usage: `/cancel_schedule <task_id>`"}
-        task_id = parts[1]
-        from services.bridge_api import bridge_cancel_scheduled_message
-        result = bridge_cancel_scheduled_message(task_id)
-        if result.get("ok"):
-            return {"reply": "✅ Scheduled message cancelled"}
-        return {"reply": f"Failed: {result.get('error', 'unknown error')}"}
+        task_id = parts[1].strip()
+        from services.tasks import task_store
+        task = task_store.get(task_id)
+        if not task:
+            return {"reply": f"I couldn't find task #{task_id}."}
+        if not is_creator and task.get("owner_user_id") != user_phone and task.get("owner_jid") != session_id:
+            return {"reply": "🔒 You can only cancel your own scheduled messages."}
+        if task.get("status") != "pending":
+            return {"reply": f"Task #{task_id} is {task.get('status')}, so it can't be cancelled."}
+        cancelled = task_store.cancel(task_id)
+        return {"reply": f"✅ Scheduled message #{task_id} cancelled." if cancelled and cancelled.get("status") == "cancelled" else f"Task #{task_id} could not be cancelled."}
     
     # Reaction handling (when user reacts to bot's message)
     if lower.startswith("/react "):
@@ -1218,18 +1232,40 @@ def handle_commands(raw_question: str, user_phone: str, session_id: str, quoted:
         if result.get("ok"):
             return {"reply": f"Reacted with {emoji}"}
         return {"reply": f"Failed: {result.get('error', 'unknown error')}"}
+
+    if lower == "/send" or lower.startswith("/send "):
+        match = re.match(r"^/send\s+(\"[^\"]+\"|'[^']+'|[^\s]+)\s+--\s+(.+)$", raw_question.strip(), re.DOTALL)
+        if not match:
+            return {"reply": 'Usage: `/send <contact or phone> -- <message>` (quote contact names with spaces, e.g. `/send "Jane Doe" -- I will be late`).'}
+        recipient = match.group(1).strip().strip("\"'")
+        message = match.group(2).strip()
+        if not recipient or not message:
+            return {"reply": 'Both a recipient and message are required. Example: `/send "Jane Doe" -- I will be late`.'}
+        if len(message) > 4000:
+            return {"reply": "That message is too long to send in one WhatsApp message. Please shorten it."}
+        from services.bridge_api import bridge_send, resolve_message_recipient
+        target_jid, resolve_error = resolve_message_recipient(recipient)
+        if not target_jid:
+            if resolve_error in ("ambiguous_contact", "ambiguous_group"):
+                return {"reply": f"I found more than one match for {recipient!r}. Please use a phone number or a more specific name."}
+            return {"reply": f"I couldn't find {recipient!r}. Use a phone number, WhatsApp JID, or a contact/group name the bot knows."}
+        result = bridge_send(target_jid, message)
+        if result.get("ok") and result.get("message_id"):
+            return {"reply": f"Sent your message to {recipient}."}
+        return {"reply": f"I couldn't confirm delivery to {recipient}: {result.get('error') or 'WhatsApp returned no message id'}."}
     
     # Group info
     if is_group and lower == "/group_info":
-        from services.bridge_api import bridge_get_group_info
-        result = bridge_get_group_info(session_id)
+        from services.bridge_api import bridge_list_groups
+        result = bridge_list_groups()
         if result.get("ok"):
-            info = result.get("info", {})
-            participants = info.get("participants", [])
+            info = next((g for g in result.get("groups", []) if g.get("jid") == session_id), None)
+            if not info:
+                return {"reply": "I couldn't find this group in the bridge group list."}
             reply = f"📋 *Group Info*\n"
-            reply += f"Name: {info.get('subject', 'Unknown')}\n"
-            reply += f"Participants: {len(participants)}\n"
-            reply += f"Created: {info.get('creation', 'Unknown')}\n"
+            reply += f"Name: {info.get('subject') or 'Unknown'}\n"
+            reply += f"Participants: {info.get('participant_count', 0)}\n"
+            reply += f"Bot admin: {'yes' if info.get('is_bot_admin') else 'no'}\n"
             return {"reply": reply}
         return {"reply": f"Failed: {result.get('error', 'unknown error')}"}
     
@@ -1721,12 +1757,12 @@ def route_reply():
             log.debug("[Group] Skipping response - %s", skip_reason)
             return jsonify({"reply": ""}), 200
         
-        # Check admin status for command permissions
-        is_admin = is_group_admin(group_jid, sender_jid)
-        
         # Update admin list if bridge provides it
         if body.get("group_admins"):
             update_group_admins(group_jid, body["group_admins"])
+
+        # Use fresh admin data for commands on this message.
+        is_admin = is_group_admin(group_jid, sender_jid)
         
         # Update group name if provided
         if body.get("group_name_str"):
@@ -1897,8 +1933,8 @@ def route_reply():
         profile["is_creator"] = canonical_creator
         profile_mgr.save()
     if sender_jid and not sender_jid.endswith("@g.us"):
-        profile["jid"] = sender_jid
-        profile_mgr.save()
+        if profile.get("jid") != sender_jid:
+            profile_mgr.update_profile(user_phone, jid=sender_jid)
 
     if raw_question.strip().lower().startswith("/metadata"):
         if not canonical_creator or is_group:
@@ -2291,7 +2327,7 @@ def route_reply():
         if not allowed:
             return jsonify({"reply": error_msg}), 200
     
-    command_reply = handle_commands(raw_question, user_phone, session_id, quoted, is_group)
+    command_reply = handle_commands(raw_question, user_phone, session_id, quoted, is_group, is_admin=is_admin)
     if command_reply:
         return jsonify(command_reply), 200
 

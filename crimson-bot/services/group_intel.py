@@ -485,6 +485,12 @@ ADMIN_ONLY_COMMANDS = {
 }
 
 GROUP_ADMIN_COMMANDS = {
+    "/group_ban",
+    "/group_unban",
+    "/group_mute",
+    "/group_unmute",
+    "/group_promote",
+    "/group_demote",
     "/briefing_subscribe",
     "/briefing_unsubscribe",
     "/brief_sub",
